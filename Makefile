@@ -139,6 +139,26 @@ $(OS_ELF): $(OS_ELF64)
 
 os: $(OS_ELF)
 
+# --- Phase 2 (Limine UEFI 64-bit Bare-Metal Target, >4 GiB RAM support) ---
+OS_LIMINE_ELF     := $(BUILD)/asm-llm-os-limine.elf
+OS_LIMINE_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker_limine.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
+OS_LIMINE_OBJS    := \
+	$(OS_BUILD)/boot_limine.o \
+	$(OS_BUILD)/drivers.o \
+	$(OS_BUILD)/runtime_limine.o \
+	$(OS_BUILD)/smp_limine.o \
+	$(OS_BUILD)/kernel_limine.o \
+	$(OS_BUILD)/math.o \
+	$(OS_BUILD)/matmul.o \
+	$(OS_BUILD)/tokenizer.o \
+	$(OS_BUILD)/transformer.o
+
+$(OS_LIMINE_ELF): $(OS_LIMINE_OBJS) $(P2_DIR)/linker_limine.ld
+	$(LD) $(OS_LIMINE_LDFLAGS) $(OS_LIMINE_OBJS) -o $@
+
+os-limine: $(OS_LIMINE_ELF)
+	ls -la $(OS_LIMINE_ELF)
+
 os-check: $(OS_ELF)
 	ls -la $(OS_ELF)
 	file $(OS_ELF)

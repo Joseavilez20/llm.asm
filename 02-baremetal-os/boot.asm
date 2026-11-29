@@ -31,14 +31,26 @@ global g_mb_magic
 global g_mb_info
 global g_boot_tsc
 global g_has_avx2_fma
+global g_fb_ptr
+global g_fb_pitch
+global g_fb_width
+global g_fb_height
 
 ; ============================================================================
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
 ; ============================================================================
+%define MB_FLAGS_FB     (MB_HEADER_FLAGS | (1 << 2))
+%define MB_CHECKSUM_FB  ((-(MB_HEADER_MAGIC + MB_FLAGS_FB)) & 0xFFFFFFFF)
+
 section .multiboot align=4
     dd MB_HEADER_MAGIC
-    dd MB_HEADER_FLAGS
-    dd MB_HEADER_CHECKSUM
+    dd MB_FLAGS_FB
+    dd MB_CHECKSUM_FB
+    dd 0, 0, 0, 0, 0                    ; header/load/bss/entry addr (unused without bit 16)
+    dd 0                                ; mode_type = 0 (linear graphics framebuffer)
+    dd 1024                             ; preferred width
+    dd 768                              ; preferred height
+    dd 32                               ; 32 bpp (XRGB8888)
 
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap
@@ -162,13 +174,15 @@ long_mode_start:
 
     lea     rsp, [rel bsp_stack_top]
     and     rsp, -16
-
     ; Clean RFLAGS (IF=0, DF=0)
     push    0
     popfq
 
     ; Build & load minimal 32-entry exception IDT (catches any CPU fault cleanly)
     call    idt_setup_and_load
+
+    ; Map UEFI GOP linear framebuffer (if provided by GRUB) to 0x100000000
+    call    fb_init_early
 
     ; Check CPUID for XSAVE + AVX + FMA + AVX2
     call    check_cpu_features
@@ -185,6 +199,82 @@ long_mode_start:
     cli
     hlt
     jmp     .halt_forever
+
+
+; ----------------------------------------------------------------------------
+; void fb_init_early(void)
+; Maps the Multiboot 1 linear framebuffer (32-bit RGB) to virtual 0x100000000
+; using PDPT[4] -> pd_fb (32 MiB via 16 x 2 MiB huge pages), works whether
+; framebuffer_addr is below or above 4 GiB. Leaves g_fb_ptr = 0 on BIOS text.
+; ----------------------------------------------------------------------------
+fb_init_early:
+    push    rbx
+    mov     ebx, [rel g_mb_info]
+    test    ebx, ebx
+    jz      .done
+    test    dword [rbx], (1 << 12)      ; Multiboot info flags[12] = framebuffer
+    jz      .done
+    cmp     byte [rbx + 109], 1         ; framebuffer_type == 1 (direct RGB)
+    jne     .done
+    cmp     byte [rbx + 108], 32        ; framebuffer_bpp == 32
+    jne     .done
+
+    mov     rax, [rbx + 88]             ; framebuffer_addr (64-bit physical)
+    test    rax, rax
+    jz      .done
+
+    mov     r11, rax
+    and     r11, 0x1FFFFF               ; offset within 2 MiB page
+    and     rax, ~0x1FFFFF              ; 2 MiB-aligned physical base
+
+    ; Link PDPT[4] (virtual 0x100000000) -> pd_fb
+    lea     rcx, [rel pd_fb]
+    or      rcx, 0x03
+    mov     [rel pdpt_table + 32], rcx
+
+    ; Map 16 x 2 MiB = 32 MiB as uncacheable MMIO huge pages (0x9B)
+    lea     rdi, [rel pd_fb]
+    xor     ecx, ecx
+.map_lp:
+    mov     rdx, rax
+    or      rdx, 0x9B                   ; P | RW | PWT | PCD | PS
+    mov     [rdi + rcx*8], rdx
+    add     rax, 0x00200000
+    inc     ecx
+    cmp     ecx, 16
+    jb      .map_lp
+
+    ; Flush TLB
+    mov     rcx, cr3
+    mov     cr3, rcx
+
+    ; Save framebuffer globals
+    mov     r10, 0x100000000
+    add     r10, r11
+    mov     [rel g_fb_ptr], r10
+    mov     r8d, [rbx + 96]             ; framebuffer_pitch (bytes/row)
+    mov     r9d, [rbx + 100]            ; framebuffer_width (pixels)
+    mov     edx, [rbx + 104]            ; framebuffer_height (pixels)
+    mov     [rel g_fb_pitch], r8d
+    mov     [rel g_fb_width], r9d
+    mov     [rel g_fb_height], edx
+
+    ; Clear framebuffer to black so old GRUB text disappears cleanly
+    test    edx, edx
+    jz      .done
+    cld
+.clr_row:
+    mov     rdi, r10
+    mov     ecx, r9d
+    xor     eax, eax
+    rep     stosd
+    add     r10, r8
+    dec     edx
+    jnz     .clr_row
+
+.done:
+    pop     rbx
+    ret
 
 ; ----------------------------------------------------------------------------
 ; uint32 check_cpu_features(void) -> eax = 1 if XSAVE+AVX+FMA+AVX2 supported
@@ -397,6 +487,8 @@ alignb 4096
 pml4_table:     resb 4096
 pdpt_table:     resb 4096
 pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
+alignb 4096
+pd_fb:          resb 4096               ; 512 x 2 MiB page dir for UEFI GOP framebuffer
 
 alignb 16
 idt64:          resb 32 * 16
@@ -410,3 +502,8 @@ g_boot_tsc:     resq 1
 g_mb_magic:     resd 1
 g_mb_info:      resd 1
 g_has_avx2_fma: resd 1
+alignb 8
+g_fb_ptr:       resq 1
+g_fb_pitch:     resd 1
+g_fb_width:     resd 1
+g_fb_height:    resd 1
